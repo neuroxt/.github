@@ -1,0 +1,52 @@
+# nxt-wandb 표준 게이트 (org Required Workflow 호스트 — neuroxt org).
+# org Ruleset "Require workflows to pass before merging" 이 이 파일을 대상 repo PR 에 주입한다.
+#   - self-detect: W&B 안 쓰는 repo 는 즉시 통과(no-op) → 전 repo 에 깔아도 안전.
+#   - Ops 를 uses:/clone 안 함 → cross-org visibility·PAT 무관. nxt-wandb 는 S3 미러에서 OIDC 로 받는다.
+#   - 미러는 NeuroXT-Ops/Ops 의 mirror-nxt-wandb.yml 이 최신 유지 (s3://neuroxt-personal/nxt-wandb).
+# 전제: org variable WANDB_GATE_READER_ROLE = github-actions-wandb-gate-reader role ARN.
+# 배경/롤아웃: NeuroXT-Ops/Ops docs/wandb-gate-rollout.md
+name: W&B gate
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # self-skip: W&B 안 쓰는 repo 는 즉시 통과(no-op).
+      - name: Detect W&B usage
+        id: detect
+        run: |
+          if grep -rqsE "import wandb|from wandb|WandbLogger|nxt[_-]wandb" \
+               --include="*.py" --include="*.toml" --include="*.cfg" --include="*.txt" .; then
+            echo "use=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ W&B 미사용 repo — 게이트 skip (pass)."
+          fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.detect.outputs.use == 'true'
+        with:
+          role-to-assume: ${{ vars.WANDB_GATE_READER_ROLE }}
+          aws-region: ap-northeast-2
+      - uses: actions/setup-python@v5
+        if: steps.detect.outputs.use == 'true'
+        with:
+          python-version: "3.11"
+      - name: Install nxt-wandb (S3 mirror) + run gate
+        if: steps.detect.outputs.use == 'true'
+        run: |
+          if [ -z "${{ vars.WANDB_GATE_READER_ROLE }}" ]; then
+            echo "::error::org variable WANDB_GATE_READER_ROLE 미설정 — neuroxt org Variables 에 reader role ARN 등록 필요"; exit 1
+          fi
+          aws s3 sync s3://neuroxt-personal/nxt-wandb /tmp/nxt-wandb --only-show-errors
+          python -m pip install --upgrade pip
+          pip install /tmp/nxt-wandb
+          python -m nxt_wandb.ci_check .
